@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -317,13 +318,9 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 	}
 	span.AddEvent("prepared")
 
-	total := &pb.Money{CurrencyCode: req.UserCurrency,
-		Units: 0,
-		Nanos: 0}
-	total = money.Must(money.Sum(total, prep.shippingCostLocalized))
-	for _, it := range prep.orderItems {
-		multPrice := money.MultiplySlow(it.Cost, uint32(it.GetItem().GetQuantity()))
-		total = money.Must(money.Sum(total, multPrice))
+	total, err := orderTotal(ctx, req.UserCurrency, prep)
+	if err != nil {
+		return nil, err
 	}
 
 	txID, err := cs.chargeCard(ctx, total, req.CreditCard)
@@ -390,6 +387,37 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 
 	resp := &pb.PlaceOrderResponse{Order: orderResult}
 	return resp, nil
+}
+
+// orderTotal adds the shipping cost and every cart line. It refuses a quantity
+// below 1 and a total that does not fit, both with codes.InvalidArgument.
+func orderTotal(ctx context.Context, currency string, prep orderPrep) (*pb.Money, error) {
+	fail := func(err error) (*pb.Money, error) {
+		logger.ErrorContext(ctx, "failed to compute order total", slog.String("error", err.Error()))
+		if errors.Is(err, money.ErrOverflow) {
+			return nil, status.Error(codes.InvalidArgument, "the order total is too large")
+		}
+		return nil, status.Error(codes.Internal, "failed to compute the order total")
+	}
+
+	total, err := money.Sum(&pb.Money{CurrencyCode: currency}, prep.shippingCostLocalized)
+	if err != nil {
+		return fail(err)
+	}
+	for _, it := range prep.orderItems {
+		quantity := it.GetItem().GetQuantity()
+		if quantity < 1 {
+			return nil, status.Errorf(codes.InvalidArgument, "quantity of %q must be at least 1", it.GetItem().GetProductId())
+		}
+		line, err := money.Multiply(it.Cost, uint32(quantity))
+		if err != nil {
+			return fail(err)
+		}
+		if total, err = money.Sum(total, line); err != nil {
+			return fail(err)
+		}
+	}
+	return total, nil
 }
 
 type orderPrep struct {
