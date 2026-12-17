@@ -52,6 +52,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -254,6 +255,7 @@ func main() {
 
 	var srv = grpc.NewServer(
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
+		mustTLSServerOption(),
 	)
 	pb.RegisterCheckoutServiceServer(srv, svc)
 
@@ -520,9 +522,52 @@ func (cs *checkout) prepareOrderItemsAndShippingQuoteFromCart(ctx context.Contex
 	return out, nil
 }
 
+// ---- switch: encryption (CHECKOUT_TLS_*) ----
+
+// tlsServerOption serves TLS when both CHECKOUT_TLS_CERT_FILE and
+// CHECKOUT_TLS_KEY_FILE are set. With neither set it changes nothing. With only
+// one of them set it returns an error.
+func tlsServerOption() (grpc.ServerOption, error) {
+	certFile := os.Getenv("CHECKOUT_TLS_CERT_FILE")
+	keyFile := os.Getenv("CHECKOUT_TLS_KEY_FILE")
+	if certFile == "" && keyFile == "" {
+		return grpc.EmptyServerOption{}, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, fmt.Errorf("CHECKOUT_TLS_CERT_FILE and CHECKOUT_TLS_KEY_FILE must be set together")
+	}
+	creds, err := credentials.NewServerTLSFromFile(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("loading the TLS certificate: %w", err)
+	}
+	return grpc.Creds(creds), nil
+}
+
+func mustTLSServerOption() grpc.ServerOption {
+	opt, err := tlsServerOption()
+	if err != nil {
+		panic(err)
+	}
+	return opt
+}
+
+// clientTransportCreds makes every outbound gRPC client verify its server with
+// the CA in CHECKOUT_TLS_CA_FILE. Unset means plaintext, as before.
+func clientTransportCreds() credentials.TransportCredentials {
+	caFile := os.Getenv("CHECKOUT_TLS_CA_FILE")
+	if caFile == "" {
+		return insecure.NewCredentials()
+	}
+	creds, err := credentials.NewClientTLSFromFile(caFile, "")
+	if err != nil {
+		panic(fmt.Errorf("loading CHECKOUT_TLS_CA_FILE: %w", err))
+	}
+	return creds
+}
+
 func mustCreateClient(svcAddr string) *grpc.ClientConn {
 	c, err := grpc.NewClient(svcAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(clientTransportCreds()),
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
 	)
 	if err != nil {
