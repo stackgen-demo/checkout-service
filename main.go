@@ -63,6 +63,8 @@ import (
 	pb "github.com/open-telemetry/opentelemetry-demo/src/checkout/genproto/oteldemo"
 	"github.com/open-telemetry/opentelemetry-demo/src/checkout/kafka"
 	"github.com/open-telemetry/opentelemetry-demo/src/checkout/money"
+
+	idemd "google.golang.org/grpc/metadata"
 )
 
 //go:generate go install google.golang.org/protobuf/cmd/protoc-gen-go
@@ -156,6 +158,7 @@ type checkout struct {
 	currencySvcClient       pb.CurrencyServiceClient
 	emailSvcClient          pb.EmailServiceClient
 	paymentSvcClient        pb.PaymentServiceClient
+	replay                  *replayGuard
 }
 
 func main() {
@@ -245,6 +248,8 @@ func main() {
 			logger.Error(err.Error())
 		}
 	}
+
+	svc.replay = mustReplayFromEnv()
 
 	logger.Info(fmt.Sprintf("service config: %+v", svc))
 
@@ -358,6 +363,15 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 		}
 	}()
 
+	cached, release, replayErr := cs.replay.begin(req.UserId, idempotencyKey(ctx))
+	if replayErr != nil {
+		return nil, replayErr
+	}
+	defer release()
+	if cached != nil {
+		return cached, nil
+	}
+
 	orderID, err := uuid.NewUUID()
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to generate order uuid")
@@ -398,7 +412,9 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 	shippingTrackingAttribute := attribute.String("app.shipping.tracking.id", shippingTrackingID)
 	span.AddEvent("shipped", trace.WithAttributes(shippingTrackingAttribute))
 
-	_ = cs.emptyUserCart(ctx, req.UserId)
+	if emptyErr := cs.emptyUserCart(ctx, req.UserId); emptyErr != nil && cs.replay != nil {
+		logger.ErrorContext(ctx, "failed to empty the cart after the order", slog.String("user_id", req.UserId), slog.String("error", emptyErr.Error()))
+	}
 
 	orderResult := &pb.OrderResult{
 		OrderId:            orderID.String(),
@@ -441,6 +457,7 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 	}
 
 	resp := &pb.PlaceOrderResponse{Order: orderResult}
+	cs.replay.store(req.UserId, idempotencyKey(ctx), resp)
 	return resp, nil
 }
 
@@ -732,6 +749,108 @@ func (cs *checkout) shipOrder(ctx context.Context, address *pb.Address, items []
 	}
 
 	return shipResp.TrackingID, nil
+}
+
+// ---- switch: repeat-order (CHECKOUT_IDEMPOTENCY_TTL) ----
+
+// replayGuard keeps successful answers by user id and idempotency key, and
+// lets only one PlaceOrder per user run at a time. It lives in memory: a
+// restart forgets it and several copies of the service do not share it. A nil
+// guard means the switch is off.
+type replayGuard struct {
+	mu   sync.Mutex
+	ttl  time.Duration
+	now  func() time.Time
+	done map[string]replayEntry
+	busy map[string]struct{}
+}
+
+type replayEntry struct {
+	resp    *pb.PlaceOrderResponse
+	expires time.Time
+}
+
+func newReplayGuard(ttl time.Duration) *replayGuard {
+	return &replayGuard{
+		ttl:  ttl,
+		now:  time.Now,
+		done: map[string]replayEntry{},
+		busy: map[string]struct{}{},
+	}
+}
+
+// replayFromEnv returns nil, so the switch is off, when CHECKOUT_IDEMPOTENCY_TTL
+// is unset. A value that is not a positive Go duration is an error.
+func replayFromEnv() (*replayGuard, error) {
+	v := os.Getenv("CHECKOUT_IDEMPOTENCY_TTL")
+	if v == "" {
+		return nil, nil
+	}
+	ttl, err := time.ParseDuration(v)
+	if err != nil || ttl <= 0 {
+		return nil, fmt.Errorf("CHECKOUT_IDEMPOTENCY_TTL %q must be a positive duration such as 10m", v)
+	}
+	return newReplayGuard(ttl), nil
+}
+
+func mustReplayFromEnv() *replayGuard {
+	g, err := replayFromEnv()
+	if err != nil {
+		panic(err)
+	}
+	return g
+}
+
+func idempotencyKey(ctx context.Context) string {
+	md, _ := idemd.FromIncomingContext(ctx)
+	if v := md.Get("idempotency-key"); len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
+// begin returns the kept answer for this user and key, if there is one.
+// Otherwise it claims the user: the caller must call release when it is done.
+// A second order for a claimed user gets codes.Aborted.
+func (g *replayGuard) begin(userID, key string) (*pb.PlaceOrderResponse, func(), error) {
+	if g == nil {
+		return nil, func() {}, nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if key != "" {
+		if e, ok := g.done[userID+"\x00"+key]; ok {
+			if g.now().Before(e.expires) {
+				return proto.Clone(e.resp).(*pb.PlaceOrderResponse), func() {}, nil
+			}
+			delete(g.done, userID+"\x00"+key)
+		}
+	}
+	if _, ok := g.busy[userID]; ok {
+		return nil, nil, status.Error(codes.Aborted, "another order for this user is in progress")
+	}
+	g.busy[userID] = struct{}{}
+	return nil, func() {
+		g.mu.Lock()
+		delete(g.busy, userID)
+		g.mu.Unlock()
+	}, nil
+}
+
+// store keeps a successful answer for the TTL. It also drops expired answers.
+func (g *replayGuard) store(userID, key string, resp *pb.PlaceOrderResponse) {
+	if g == nil || key == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	for k, e := range g.done {
+		if !now.Before(e.expires) {
+			delete(g.done, k)
+		}
+	}
+	g.done[userID+"\x00"+key] = replayEntry{resp: proto.Clone(resp).(*pb.PlaceOrderResponse), expires: now.Add(g.ttl)}
 }
 
 func (cs *checkout) sendToPostProcessor(ctx context.Context, result *pb.OrderResult) {
