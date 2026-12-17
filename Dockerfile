@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
-FROM golang:1.24-bookworm AS builder
+FROM golang:1.26-bookworm AS builder
 
 WORKDIR /usr/src/app/
 
@@ -25,4 +25,5 @@ WORKDIR /usr/src/app/
 COPY --from=builder /usr/src/app/checkout/ ./
 
 EXPOSE ${CHECKOUT_PORT}
+USER 65532:65532
 ENTRYPOINT [ "./checkout" ]
