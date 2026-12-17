@@ -4,6 +4,7 @@ package money
 
 import (
 	"errors"
+	"math/big"
 
 	pb "github.com/open-telemetry/opentelemetry-demo/src/checkout/genproto/oteldemo"
 )
@@ -17,6 +18,7 @@ const (
 var (
 	ErrInvalidValue        = errors.New("one of the specified money values is invalid")
 	ErrMismatchingCurrency = errors.New("mismatching currency codes")
+	ErrOverflow            = errors.New("money amount is too large")
 )
 
 // IsValid checks if specified value has a valid units/nanos signs and ranges.
@@ -84,12 +86,18 @@ func Sum(l, r *pb.Money) (*pb.Money, error) {
 	} else if l.GetCurrencyCode() != r.GetCurrencyCode() {
 		return &pb.Money{}, ErrMismatchingCurrency
 	}
-	units := l.GetUnits() + r.GetUnits()
+	units, ok := addInt64(l.GetUnits(), r.GetUnits())
+	if !ok {
+		return &pb.Money{}, ErrOverflow
+	}
 	nanos := l.GetNanos() + r.GetNanos()
 
 	if (units == 0 && nanos == 0) || (units > 0 && nanos >= 0) || (units < 0 && nanos <= 0) {
 		// same sign <units, nanos>
-		units += int64(nanos / nanosMod)
+		units, ok = addInt64(units, int64(nanos/nanosMod))
+		if !ok {
+			return &pb.Money{}, ErrOverflow
+		}
 		nanos = nanos % nanosMod
 	} else {
 		// different sign. nanos guaranteed to not to go over the limit
@@ -108,13 +116,32 @@ func Sum(l, r *pb.Money) (*pb.Money, error) {
 		CurrencyCode: l.GetCurrencyCode()}, nil
 }
 
-// MultiplySlow is a slow multiplication operation done through adding the value
-// to itself n-1 times.
-func MultiplySlow(m *pb.Money, n uint32) *pb.Money {
-	out := m
-	for n > 1 {
-		out = Must(Sum(out, m))
-		n--
+// addInt64 adds a and b and reports false when the result does not fit.
+func addInt64(a, b int64) (int64, bool) {
+	c := a + b
+	if (b > 0 && c < a) || (b < 0 && c > a) {
+		return 0, false
 	}
-	return out
+	return c, true
+}
+
+// Multiply returns m multiplied by n in constant time. It returns
+// ErrInvalidValue for an invalid m and ErrOverflow when the result does not
+// fit into units and nanos.
+func Multiply(m *pb.Money, n uint32) (*pb.Money, error) {
+	if !IsValid(m) {
+		return &pb.Money{}, ErrInvalidValue
+	}
+	total := new(big.Int).Mul(big.NewInt(m.GetUnits()), big.NewInt(nanosMod))
+	total.Add(total, big.NewInt(int64(m.GetNanos())))
+	total.Mul(total, new(big.Int).SetUint64(uint64(n)))
+
+	units, nanos := new(big.Int).QuoRem(total, big.NewInt(nanosMod), new(big.Int))
+	if !units.IsInt64() {
+		return &pb.Money{}, ErrOverflow
+	}
+	return &pb.Money{
+		Units:        units.Int64(),
+		Nanos:        int32(nanos.Int64()),
+		CurrencyCode: m.GetCurrencyCode()}, nil
 }

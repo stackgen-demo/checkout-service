@@ -3,7 +3,9 @@
 package money
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 
@@ -229,5 +231,45 @@ func TestSum(t *testing.T) {
 				t.Errorf("Sum([%v],[%v]) = %v, want %v", tt.args.l, tt.args.r, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMultiply(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      *pb.Money
+		n       uint32
+		want    *pb.Money
+		wantErr error
+	}{
+		{"one", mmc(1, 500000000, "USD"), 1, mmc(1, 500000000, "USD"), nil},
+		{"three", mmc(1, 500000000, "USD"), 3, mmc(4, 500000000, "USD"), nil},
+		{"nanos carry", mmc(0, 999999999, "USD"), 4, mmc(3, 999999996, "USD"), nil},
+		{"negative", mmc(-2, -250000000, "USD"), 2, mmc(-4, -500000000, "USD"), nil},
+		{"zero count", mmc(7, 0, "USD"), 0, mmc(0, 0, "USD"), nil},
+		{"max count is fast", mmc(10, 0, "USD"), math.MaxUint32, mmc(42949672950, 0, "USD"), nil},
+		{"overflow", mmc(math.MaxInt64, 0, "USD"), 2, nil, ErrOverflow},
+		{"negative overflow", mmc(math.MinInt64, 0, "USD"), 2, nil, ErrOverflow},
+		{"invalid money", mm(1, -1), 2, nil, ErrInvalidValue},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Multiply(tt.in, tt.n)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr == nil && !AreEquals(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSum_overflow(t *testing.T) {
+	if _, err := Sum(mmc(math.MaxInt64, 0, "USD"), mmc(1, 0, "USD")); !errors.Is(err, ErrOverflow) {
+		t.Errorf("err = %v, want ErrOverflow", err)
+	}
+	if _, err := Sum(mmc(math.MaxInt64, 999999999, "USD"), mmc(0, 1, "USD")); !errors.Is(err, ErrOverflow) {
+		t.Errorf("carry: err = %v, want ErrOverflow", err)
 	}
 }

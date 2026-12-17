@@ -5,7 +5,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -47,15 +52,19 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/open-telemetry/opentelemetry-demo/src/checkout/genproto/oteldemo"
 	"github.com/open-telemetry/opentelemetry-demo/src/checkout/kafka"
 	"github.com/open-telemetry/opentelemetry-demo/src/checkout/money"
+
+	idemd "google.golang.org/grpc/metadata"
 )
 
 //go:generate go install google.golang.org/protobuf/cmd/protoc-gen-go
@@ -140,6 +149,7 @@ type checkout struct {
 	emailSvcAddr          string
 	paymentSvcAddr        string
 	kafkaBrokerSvcAddr    string
+	auth                  *authGuard
 	pb.UnimplementedCheckoutServiceServer
 	KafkaProducerClient     sarama.AsyncProducer
 	shippingSvcClient       pb.ShippingServiceClient
@@ -148,6 +158,7 @@ type checkout struct {
 	currencySvcClient       pb.CurrencyServiceClient
 	emailSvcClient          pb.EmailServiceClient
 	paymentSvcClient        pb.PaymentServiceClient
+	replay                  *replayGuard
 }
 
 func main() {
@@ -197,6 +208,7 @@ func main() {
 	tracer = tp.Tracer("checkout")
 
 	svc := new(checkout)
+	svc.auth = authFromEnv()
 
 	mustMapEnv(&svc.shippingSvcAddr, "SHIPPING_ADDR")
 	c := mustCreateClient(svc.shippingSvcAddr)
@@ -237,6 +249,8 @@ func main() {
 		}
 	}
 
+	svc.replay = mustReplayFromEnv()
+
 	logger.Info(fmt.Sprintf("service config: %+v", svc))
 
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%s", port))
@@ -246,6 +260,7 @@ func main() {
 
 	var srv = grpc.NewServer(
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
+		mustTLSServerOption(),
 	)
 	pb.RegisterCheckoutServiceServer(srv, svc)
 
@@ -268,6 +283,44 @@ func main() {
 
 	srv.GracefulStop()
 	logger.Info("Checkout gRPC server stopped")
+}
+
+// ---- switch: sign-in (CHECKOUT_AUTH_KEY) ----
+
+// authGuard checks the caller's token. A nil guard means the switch is off.
+type authGuard struct {
+	key []byte
+}
+
+// authFromEnv returns nil, so the switch is off, when CHECKOUT_AUTH_KEY is unset.
+func authFromEnv() *authGuard {
+	return authFromKey(os.Getenv("CHECKOUT_AUTH_KEY"))
+}
+
+func authFromKey(key string) *authGuard {
+	if key == "" {
+		return nil
+	}
+	return &authGuard{key: []byte(key)}
+}
+
+// check wants the metadata `authorization: Bearer <token>`, where token is the
+// lowercase hex HMAC-SHA256 of the user id. It never logs the key or a token.
+func (g *authGuard) check(ctx context.Context, userID string) error {
+	if g == nil {
+		return nil
+	}
+	mac := hmac.New(sha256.New, g.key)
+	mac.Write([]byte(userID))
+	want := []byte(hex.EncodeToString(mac.Sum(nil)))
+
+	md, _ := metadata.FromIncomingContext(ctx)
+	for _, v := range md.Get("authorization") {
+		if token, ok := strings.CutPrefix(v, "Bearer "); ok && hmac.Equal([]byte(token), want) {
+			return nil
+		}
+	}
+	return status.Error(codes.Unauthenticated, "missing or invalid token")
 }
 
 func mustMapEnv(target *string, envKey string) {
@@ -299,12 +352,25 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 		slog.String("user_currency", req.UserCurrency),
 	)
 
+	if err := cs.auth.check(ctx, req.UserId); err != nil {
+		return nil, err
+	}
+
 	var err error
 	defer func() {
 		if err != nil {
 			span.AddEvent("error", trace.WithAttributes(semconv.ExceptionMessageKey.String(err.Error())))
 		}
 	}()
+
+	cached, release, replayErr := cs.replay.begin(req.UserId, idempotencyKey(ctx))
+	if replayErr != nil {
+		return nil, replayErr
+	}
+	defer release()
+	if cached != nil {
+		return cached, nil
+	}
 
 	orderID, err := uuid.NewUUID()
 	if err != nil {
@@ -313,22 +379,21 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 
 	prep, err := cs.prepareOrderItemsAndShippingQuoteFromCart(ctx, req.UserId, req.UserCurrency, req.Address)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, err.Error())
+		// the full error goes to the log; callers get a fixed text
+		logger.ErrorContext(ctx, "failed to prepare order", slog.String("error", err.Error()))
+		return nil, status.Error(codes.Internal, "failed to prepare the order")
 	}
 	span.AddEvent("prepared")
 
-	total := &pb.Money{CurrencyCode: req.UserCurrency,
-		Units: 0,
-		Nanos: 0}
-	total = money.Must(money.Sum(total, prep.shippingCostLocalized))
-	for _, it := range prep.orderItems {
-		multPrice := money.MultiplySlow(it.Cost, uint32(it.GetItem().GetQuantity()))
-		total = money.Must(money.Sum(total, multPrice))
+	total, err := orderTotal(ctx, req.UserCurrency, prep)
+	if err != nil {
+		return nil, err
 	}
 
 	txID, err := cs.chargeCard(ctx, total, req.CreditCard)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to charge card: %+v", err)
+		logger.ErrorContext(ctx, "failed to charge card", slog.String("error", err.Error()))
+		return nil, status.Error(codes.Internal, "failed to charge the card")
 	}
 
 	span.AddEvent("charged",
@@ -341,12 +406,15 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 
 	shippingTrackingID, err := cs.shipOrder(ctx, req.Address, prep.cartItems)
 	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "shipping error: %+v", err)
+		logger.ErrorContext(ctx, "failed to ship order", slog.String("error", err.Error()))
+		return nil, status.Error(codes.Unavailable, "shipping is unavailable")
 	}
 	shippingTrackingAttribute := attribute.String("app.shipping.tracking.id", shippingTrackingID)
 	span.AddEvent("shipped", trace.WithAttributes(shippingTrackingAttribute))
 
-	_ = cs.emptyUserCart(ctx, req.UserId)
+	if emptyErr := cs.emptyUserCart(ctx, req.UserId); emptyErr != nil && cs.replay != nil {
+		logger.ErrorContext(ctx, "failed to empty the cart after the order", slog.String("user_id", req.UserId), slog.String("error", emptyErr.Error()))
+	}
 
 	orderResult := &pb.OrderResult{
 		OrderId:            orderID.String(),
@@ -389,7 +457,39 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 	}
 
 	resp := &pb.PlaceOrderResponse{Order: orderResult}
+	cs.replay.store(req.UserId, idempotencyKey(ctx), resp)
 	return resp, nil
+}
+
+// orderTotal adds the shipping cost and every cart line. It refuses a quantity
+// below 1 and a total that does not fit, both with codes.InvalidArgument.
+func orderTotal(ctx context.Context, currency string, prep orderPrep) (*pb.Money, error) {
+	fail := func(err error) (*pb.Money, error) {
+		logger.ErrorContext(ctx, "failed to compute order total", slog.String("error", err.Error()))
+		if errors.Is(err, money.ErrOverflow) {
+			return nil, status.Error(codes.InvalidArgument, "the order total is too large")
+		}
+		return nil, status.Error(codes.Internal, "failed to compute the order total")
+	}
+
+	total, err := money.Sum(&pb.Money{CurrencyCode: currency}, prep.shippingCostLocalized)
+	if err != nil {
+		return fail(err)
+	}
+	for _, it := range prep.orderItems {
+		quantity := it.GetItem().GetQuantity()
+		if quantity < 1 {
+			return nil, status.Errorf(codes.InvalidArgument, "quantity of %q must be at least 1", it.GetItem().GetProductId())
+		}
+		line, err := money.Multiply(it.Cost, uint32(quantity))
+		if err != nil {
+			return fail(err)
+		}
+		if total, err = money.Sum(total, line); err != nil {
+			return fail(err)
+		}
+	}
+	return total, nil
 }
 
 type orderPrep struct {
@@ -439,9 +539,52 @@ func (cs *checkout) prepareOrderItemsAndShippingQuoteFromCart(ctx context.Contex
 	return out, nil
 }
 
+// ---- switch: encryption (CHECKOUT_TLS_*) ----
+
+// tlsServerOption serves TLS when both CHECKOUT_TLS_CERT_FILE and
+// CHECKOUT_TLS_KEY_FILE are set. With neither set it changes nothing. With only
+// one of them set it returns an error.
+func tlsServerOption() (grpc.ServerOption, error) {
+	certFile := os.Getenv("CHECKOUT_TLS_CERT_FILE")
+	keyFile := os.Getenv("CHECKOUT_TLS_KEY_FILE")
+	if certFile == "" && keyFile == "" {
+		return grpc.EmptyServerOption{}, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, fmt.Errorf("CHECKOUT_TLS_CERT_FILE and CHECKOUT_TLS_KEY_FILE must be set together")
+	}
+	creds, err := credentials.NewServerTLSFromFile(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("loading the TLS certificate: %w", err)
+	}
+	return grpc.Creds(creds), nil
+}
+
+func mustTLSServerOption() grpc.ServerOption {
+	opt, err := tlsServerOption()
+	if err != nil {
+		panic(err)
+	}
+	return opt
+}
+
+// clientTransportCreds makes every outbound gRPC client verify its server with
+// the CA in CHECKOUT_TLS_CA_FILE. Unset means plaintext, as before.
+func clientTransportCreds() credentials.TransportCredentials {
+	caFile := os.Getenv("CHECKOUT_TLS_CA_FILE")
+	if caFile == "" {
+		return insecure.NewCredentials()
+	}
+	creds, err := credentials.NewClientTLSFromFile(caFile, "")
+	if err != nil {
+		panic(fmt.Errorf("loading CHECKOUT_TLS_CA_FILE: %w", err))
+	}
+	return creds
+}
+
 func mustCreateClient(svcAddr string) *grpc.ClientConn {
 	c, err := grpc.NewClient(svcAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(clientTransportCreds()),
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
 	)
 	if err != nil {
@@ -460,7 +603,7 @@ func (cs *checkout) quoteShipping(ctx context.Context, address *pb.Address, item
 		return nil, fmt.Errorf("failed to marshal ship order request: %+v", err)
 	}
 
-	resp, err := otelhttp.Post(ctx, cs.shippingSvcAddr+"/get-quote", "application/json", bytes.NewBuffer(quotePayload))
+	resp, err := otelPost(ctx, cs.shippingSvcAddr+"/get-quote", "application/json", bytes.NewBuffer(quotePayload))
 	if err != nil {
 		return nil, fmt.Errorf("failed POST to shipping service: %+v", err)
 	}
@@ -558,7 +701,7 @@ func (cs *checkout) sendOrderConfirmation(ctx context.Context, email string, ord
 		return fmt.Errorf("failed to marshal order to JSON: %+v", err)
 	}
 
-	resp, err := otelhttp.Post(ctx, cs.emailSvcAddr+"/send_order_confirmation", "application/json", bytes.NewBuffer(emailPayload))
+	resp, err := otelPost(ctx, cs.emailSvcAddr+"/send_order_confirmation", "application/json", bytes.NewBuffer(emailPayload))
 	if err != nil {
 		return fmt.Errorf("failed POST to email service: %+v", err)
 	}
@@ -580,7 +723,7 @@ func (cs *checkout) shipOrder(ctx context.Context, address *pb.Address, items []
 		return "", fmt.Errorf("failed to marshal ship order request: %+v", err)
 	}
 
-	resp, err := otelhttp.Post(ctx, cs.shippingSvcAddr+"/ship-order", "application/json", bytes.NewBuffer(shipPayload))
+	resp, err := otelPost(ctx, cs.shippingSvcAddr+"/ship-order", "application/json", bytes.NewBuffer(shipPayload))
 	if err != nil {
 		return "", fmt.Errorf("failed POST to shipping service: %+v", err)
 	}
@@ -606,6 +749,108 @@ func (cs *checkout) shipOrder(ctx context.Context, address *pb.Address, items []
 	}
 
 	return shipResp.TrackingID, nil
+}
+
+// ---- switch: repeat-order (CHECKOUT_IDEMPOTENCY_TTL) ----
+
+// replayGuard keeps successful answers by user id and idempotency key, and
+// lets only one PlaceOrder per user run at a time. It lives in memory: a
+// restart forgets it and several copies of the service do not share it. A nil
+// guard means the switch is off.
+type replayGuard struct {
+	mu   sync.Mutex
+	ttl  time.Duration
+	now  func() time.Time
+	done map[string]replayEntry
+	busy map[string]struct{}
+}
+
+type replayEntry struct {
+	resp    *pb.PlaceOrderResponse
+	expires time.Time
+}
+
+func newReplayGuard(ttl time.Duration) *replayGuard {
+	return &replayGuard{
+		ttl:  ttl,
+		now:  time.Now,
+		done: map[string]replayEntry{},
+		busy: map[string]struct{}{},
+	}
+}
+
+// replayFromEnv returns nil, so the switch is off, when CHECKOUT_IDEMPOTENCY_TTL
+// is unset. A value that is not a positive Go duration is an error.
+func replayFromEnv() (*replayGuard, error) {
+	v := os.Getenv("CHECKOUT_IDEMPOTENCY_TTL")
+	if v == "" {
+		return nil, nil
+	}
+	ttl, err := time.ParseDuration(v)
+	if err != nil || ttl <= 0 {
+		return nil, fmt.Errorf("CHECKOUT_IDEMPOTENCY_TTL %q must be a positive duration such as 10m", v)
+	}
+	return newReplayGuard(ttl), nil
+}
+
+func mustReplayFromEnv() *replayGuard {
+	g, err := replayFromEnv()
+	if err != nil {
+		panic(err)
+	}
+	return g
+}
+
+func idempotencyKey(ctx context.Context) string {
+	md, _ := idemd.FromIncomingContext(ctx)
+	if v := md.Get("idempotency-key"); len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
+// begin returns the kept answer for this user and key, if there is one.
+// Otherwise it claims the user: the caller must call release when it is done.
+// A second order for a claimed user gets codes.Aborted.
+func (g *replayGuard) begin(userID, key string) (*pb.PlaceOrderResponse, func(), error) {
+	if g == nil {
+		return nil, func() {}, nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if key != "" {
+		if e, ok := g.done[userID+"\x00"+key]; ok {
+			if g.now().Before(e.expires) {
+				return proto.Clone(e.resp).(*pb.PlaceOrderResponse), func() {}, nil
+			}
+			delete(g.done, userID+"\x00"+key)
+		}
+	}
+	if _, ok := g.busy[userID]; ok {
+		return nil, nil, status.Error(codes.Aborted, "another order for this user is in progress")
+	}
+	g.busy[userID] = struct{}{}
+	return nil, func() {
+		g.mu.Lock()
+		delete(g.busy, userID)
+		g.mu.Unlock()
+	}, nil
+}
+
+// store keeps a successful answer for the TTL. It also drops expired answers.
+func (g *replayGuard) store(userID, key string, resp *pb.PlaceOrderResponse) {
+	if g == nil || key == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	for k, e := range g.done {
+		if !now.Before(e.expires) {
+			delete(g.done, k)
+		}
+	}
+	g.done[userID+"\x00"+key] = replayEntry{resp: proto.Clone(resp).(*pb.PlaceOrderResponse), expires: now.Add(g.ttl)}
 }
 
 func (cs *checkout) sendToPostProcessor(ctx context.Context, result *pb.OrderResult) {
@@ -726,4 +971,16 @@ func (cs *checkout) getIntFeatureFlag(ctx context.Context, featureFlagName strin
 	)
 
 	return int(featureFlagValue)
+}
+
+// otelPost sends a traced POST. It replaces otelhttp.Post, which newer
+// versions of otelhttp no longer provide, and behaves the same way.
+func otelPost(ctx context.Context, url, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	client := http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)}
+	return client.Do(req)
 }
