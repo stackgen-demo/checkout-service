@@ -5,6 +5,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -51,6 +55,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -141,6 +146,7 @@ type checkout struct {
 	emailSvcAddr          string
 	paymentSvcAddr        string
 	kafkaBrokerSvcAddr    string
+	auth                  *authGuard
 	pb.UnimplementedCheckoutServiceServer
 	KafkaProducerClient     sarama.AsyncProducer
 	shippingSvcClient       pb.ShippingServiceClient
@@ -198,6 +204,7 @@ func main() {
 	tracer = tp.Tracer("checkout")
 
 	svc := new(checkout)
+	svc.auth = authFromEnv()
 
 	mustMapEnv(&svc.shippingSvcAddr, "SHIPPING_ADDR")
 	c := mustCreateClient(svc.shippingSvcAddr)
@@ -271,6 +278,44 @@ func main() {
 	logger.Info("Checkout gRPC server stopped")
 }
 
+// ---- switch: sign-in (CHECKOUT_AUTH_KEY) ----
+
+// authGuard checks the caller's token. A nil guard means the switch is off.
+type authGuard struct {
+	key []byte
+}
+
+// authFromEnv returns nil, so the switch is off, when CHECKOUT_AUTH_KEY is unset.
+func authFromEnv() *authGuard {
+	return authFromKey(os.Getenv("CHECKOUT_AUTH_KEY"))
+}
+
+func authFromKey(key string) *authGuard {
+	if key == "" {
+		return nil
+	}
+	return &authGuard{key: []byte(key)}
+}
+
+// check wants the metadata `authorization: Bearer <token>`, where token is the
+// lowercase hex HMAC-SHA256 of the user id. It never logs the key or a token.
+func (g *authGuard) check(ctx context.Context, userID string) error {
+	if g == nil {
+		return nil
+	}
+	mac := hmac.New(sha256.New, g.key)
+	mac.Write([]byte(userID))
+	want := []byte(hex.EncodeToString(mac.Sum(nil)))
+
+	md, _ := metadata.FromIncomingContext(ctx)
+	for _, v := range md.Get("authorization") {
+		if token, ok := strings.CutPrefix(v, "Bearer "); ok && hmac.Equal([]byte(token), want) {
+			return nil
+		}
+	}
+	return status.Error(codes.Unauthenticated, "missing or invalid token")
+}
+
 func mustMapEnv(target *string, envKey string) {
 	v := os.Getenv(envKey)
 	if v == "" {
@@ -299,6 +344,10 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 		slog.String("user_id", req.UserId),
 		slog.String("user_currency", req.UserCurrency),
 	)
+
+	if err := cs.auth.check(ctx, req.UserId); err != nil {
+		return nil, err
+	}
 
 	var err error
 	defer func() {
