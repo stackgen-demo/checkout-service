@@ -314,7 +314,9 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 
 	prep, err := cs.prepareOrderItemsAndShippingQuoteFromCart(ctx, req.UserId, req.UserCurrency, req.Address)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "%s", err.Error())
+		// the full error goes to the log; callers get a fixed text
+		logger.ErrorContext(ctx, "failed to prepare order", slog.String("error", err.Error()))
+		return nil, status.Error(codes.Internal, "failed to prepare the order")
 	}
 	span.AddEvent("prepared")
 
@@ -325,7 +327,8 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 
 	txID, err := cs.chargeCard(ctx, total, req.CreditCard)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to charge card: %+v", err)
+		logger.ErrorContext(ctx, "failed to charge card", slog.String("error", err.Error()))
+		return nil, status.Error(codes.Internal, "failed to charge the card")
 	}
 
 	span.AddEvent("charged",
@@ -338,7 +341,8 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 
 	shippingTrackingID, err := cs.shipOrder(ctx, req.Address, prep.cartItems)
 	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "shipping error: %+v", err)
+		logger.ErrorContext(ctx, "failed to ship order", slog.String("error", err.Error()))
+		return nil, status.Error(codes.Unavailable, "shipping is unavailable")
 	}
 	shippingTrackingAttribute := attribute.String("app.shipping.tracking.id", shippingTrackingID)
 	span.AddEvent("shipped", trace.WithAttributes(shippingTrackingAttribute))
